@@ -140,6 +140,28 @@ export function buildFinalFarewellEmail({ postUrl = DEFAULT_POST_URL, san = null
   return { subject, text, html };
 }
 
+export function buildOwnerMagicLinkEmail({ postUrl = DEFAULT_POST_URL, magicLinkUrl }) {
+  const subject = 'Owner Mode sign-in link — Ephemeral Correspondence Chess';
+  const text = [
+    'A fresh single-use Owner Mode sign-in link was requested for Ephemeral Correspondence Chess.',
+    '',
+    'Open Owner Mode:',
+    magicLinkUrl,
+    '',
+    `If you did not request this link, you can safely ignore this email. Board: ${postUrl}`
+  ].join('\n');
+
+  const html = wrapHtml(
+    subject,
+    `<h2 style="color:#0f172a;margin:0 0 12px;">Owner Mode sign-in link</h2>
+<p>A fresh single-use Owner Mode link was requested for <strong>Ephemeral Correspondence Chess</strong>.</p>
+<p><a href="${escapeHtml(magicLinkUrl)}" style="display:inline-block;padding:10px 18px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">Enter Owner Mode</a></p>
+<p style="font-size:14px;color:#475569;">If you did not request this link, you can safely ignore this email.</p>`
+  );
+
+  return { subject, text, html };
+}
+
 export async function sendEmail(env, { to, subject, text, html }) {
   if (!to || typeof to !== 'string') {
     return { sent: false, reason: 'missing_recipient' };

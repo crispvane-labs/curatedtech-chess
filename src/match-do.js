@@ -14,6 +14,7 @@ import {
 import {
   DEFAULT_POST_URL,
   buildFinalFarewellEmail,
+  buildOwnerMagicLinkEmail,
   buildOwnerTurnEmail,
   buildVisitorOptInEmail,
   buildVisitorTurnEmail,
@@ -22,7 +23,72 @@ import {
 
 const IP_WINDOW_MS = 10 * 60 * 1000;
 const IP_MAX_ATTEMPTS = 5;
+const MAGIC_LINK_MAX_ATTEMPTS = 3;
 const EMAIL_COOLDOWN_MS = 60 * 1000;
+export const OWNER_COOKIE_NAME = '__Host-chess_owner';
+const OWNER_COOKIE_MAX_AGE = 43200; // 12 hours
+
+function buildOwnerSetCookie(token) {
+  return `${OWNER_COOKIE_NAME}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${OWNER_COOKIE_MAX_AGE}`;
+}
+
+function buildClearOwnerCookie() {
+  return `${OWNER_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`;
+}
+
+export function extractOwnerCookie(request) {
+  const header = request.headers.get('cookie');
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const name = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (name === OWNER_COOKIE_NAME && /^[0-9a-f]{64}$/i.test(val)) {
+      return val.toLowerCase();
+    }
+  }
+  return null;
+}
+
+function renderOwnerAuthFormHtml({ token, postUrl }) {
+  const esc = (s) =>
+    String(s)
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Enter Owner Mode — Ephemeral Correspondence Chess</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.7; max-width: 560px; margin: 48px auto; padding: 0 20px; color: #1f2937; background: #ffffff; }
+  h1 { font-size: clamp(22px, 1.25rem + 0.8vw, 28px); color: #0f172a; margin-bottom: 12px; }
+  button { margin-top: 16px; padding: 12px 20px; border: none; border-radius: 8px; background: #0f172a; color: #ffffff; font-size: 16px; font-weight: 600; cursor: pointer; }
+  a.back { display: inline-block; margin-left: 14px; color: #475569; text-decoration: underline; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0f172a; color: #e2e8f0; }
+    h1 { color: #f8fafc; }
+    button { background: #f8fafc; color: #0f172a; }
+    a.back { color: #cbd5e1; }
+  }
+</style>
+</head>
+<body>
+  <h1>Confirm Owner Mode Sign-In</h1>
+  <p>Click below to consume this single-use sign-in link and unlock Black's controls on the chessboard.</p>
+  <form method="POST" action="/api/chess/owner-auth">
+    <input type="hidden" name="token" value="${esc(token)}">
+    <button type="submit">Enter Owner Mode</button>
+    <a class="back" href="${esc(postUrl)}">Cancel</a>
+  </form>
+</body>
+</html>`;
+}
 
 function constantTimeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
@@ -101,20 +167,25 @@ export class MatchSingletonDO {
     this.state = state;
     this.env = env;
     this._ipRateMap = new Map();
+    this._magicLinkRateMap = new Map();
     this._emailCooldownMap = new Map();
   }
 
-  _checkAndRecordIpRate(ipHash, now) {
+  _checkAndRecordRate(map, key, maxAttempts, now) {
     const windowStart = now - IP_WINDOW_MS;
-    const recent = (this._ipRateMap.get(ipHash) || []).filter((ts) => ts > windowStart);
-    if (recent.length >= IP_MAX_ATTEMPTS) {
+    const recent = (map.get(key) || []).filter((ts) => ts > windowStart);
+    if (recent.length >= maxAttempts) {
       const retryAfterSec = Math.max(1, Math.ceil((recent[0] + IP_WINDOW_MS - now) / 1000));
-      this._ipRateMap.set(ipHash, recent);
+      map.set(key, recent);
       return { ok: false, retryAfterSec };
     }
     recent.push(now);
-    this._ipRateMap.set(ipHash, recent);
+    map.set(key, recent);
     return { ok: true, retryAfterSec: 0 };
+  }
+
+  _checkAndRecordIpRate(ipHash, now) {
+    return this._checkAndRecordRate(this._ipRateMap, ipHash, IP_MAX_ATTEMPTS, now);
   }
 
   _checkEmailCooldown(emailHash, now) {
@@ -185,6 +256,7 @@ export class MatchSingletonDO {
       hookError = err;
     } finally {
       this._ipRateMap.clear();
+      this._magicLinkRateMap.clear();
       this._emailCooldownMap.clear();
       await this.state.storage.deleteAll();
     }
@@ -431,10 +503,127 @@ export class MatchSingletonDO {
     return { ok: true, status: 200 };
   }
 
+  async isOwnerSessionTokenValid(cookieToken) {
+    if (typeof cookieToken !== 'string' || !/^[0-9a-f]{64}$/i.test(cookieToken)) {
+      return false;
+    }
+    const storedHash = await this.state.storage.get(STORAGE_KEYS.OWNER_SESSION_HASH);
+    if (typeof storedHash !== 'string' || storedHash.length !== 64) {
+      return false;
+    }
+    const candidateHash = await sha256Hex(cookieToken.toLowerCase());
+    return constantTimeEqual(candidateHash, storedHash);
+  }
+
+  /**
+   * Consumes a single-use Owner Magic Link token and issues a short-lived session token.
+   */
+  async exchangeOwnerMagicToken({ token } = {}) {
+    if (typeof token !== 'string' || !/^[0-9a-f]{64}$/i.test(token.trim())) {
+      return { ok: false, status: 400, error: 'Owner sign-in link is invalid or expired.' };
+    }
+    const storedHash = await this.state.storage.get(STORAGE_KEYS.OWNER_MAGIC_TOKEN_HASH);
+    if (typeof storedHash !== 'string' || storedHash.length !== 64) {
+      return { ok: false, status: 400, error: 'Owner sign-in link has already been used or expired.' };
+    }
+    const candidateHash = await sha256Hex(token.trim().toLowerCase());
+    if (!constantTimeEqual(candidateHash, storedHash)) {
+      return { ok: false, status: 400, error: 'Owner sign-in link is invalid or superseded.' };
+    }
+
+    const sessionToken = generateRandomTokenHex(32);
+    const sessionHash = await sha256Hex(sessionToken);
+
+    await this.state.storage.delete(STORAGE_KEYS.OWNER_MAGIC_TOKEN_HASH);
+    await this.state.storage.put(STORAGE_KEYS.OWNER_SESSION_HASH, sessionHash);
+
+    return { ok: true, status: 303, sessionToken };
+  }
+
+  /**
+   * Owner-only concession: sends Final Farewell Email to verified last visitor,
+   * then permanently erases all Durable Object storage and restores vanilla state.
+   */
+  async concedeAsOwner({ onBeforeErase } = {}) {
+    const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+    const effectiveOnBeforeErase =
+      typeof onBeforeErase === 'function'
+        ? onBeforeErase
+        : async (snapshot) => {
+            if (snapshot.lastVisitorEmailVerified && snapshot.lastVisitorEmail) {
+              const farewell = buildFinalFarewellEmail({
+                postUrl,
+                san: null,
+                reason: 'owner_concede',
+                winner: 'w'
+              });
+              await sendEmail(this.env, { to: snapshot.lastVisitorEmail, ...farewell });
+            }
+          };
+
+    const resetResult = await this.resetToVanilla({ onBeforeErase: effectiveOnBeforeErase });
+    return {
+      ok: true,
+      status: 200,
+      outcome: { status: 'conceded', reason: 'owner_concede', winner: 'w' },
+      reset: true,
+      hookError: resetResult.hookError,
+      state: resetResult.state
+    };
+  }
+
+  /**
+   * Rate-limited fallback trigger to send a fresh Owner Magic Link to OWNER_EMAIL
+   * without disclosing the owner email address in the HTTP response.
+   */
+  async requestFallbackOwnerMagicLink({ clientIp = 'unknown', now = Date.now() } = {}) {
+    const ipHash = await sha256Hex(`magic:${clientIp}`);
+    const rate = this._checkAndRecordRate(
+      this._magicLinkRateMap,
+      ipHash,
+      MAGIC_LINK_MAX_ATTEMPTS,
+      now
+    );
+    if (!rate.ok) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSec: rate.retryAfterSec,
+        error: 'Too many sign-in link requests. Please wait before trying again.'
+      };
+    }
+
+    const ownerEmail = this.env?.OWNER_EMAIL;
+    if (typeof ownerEmail === 'string' && ownerEmail.trim().length > 0) {
+      const magicToken = generateRandomTokenHex(32);
+      const magicHash = await sha256Hex(magicToken);
+      await this.state.storage.put(STORAGE_KEYS.OWNER_MAGIC_TOKEN_HASH, magicHash);
+
+      const origin = this.env?.PUBLIC_ORIGIN || ALLOWED_ORIGIN;
+      const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+      const magicLinkUrl = `${origin}/api/chess/owner-auth?token=${magicToken}`;
+      const msg = buildOwnerMagicLinkEmail({ postUrl, magicLinkUrl });
+      try {
+        await sendEmail(this.env, { to: ownerEmail.trim(), ...msg });
+      } catch {
+        // Keep generic 202 response without leaking server mail state
+      }
+    }
+
+    return {
+      ok: true,
+      status: 202,
+      message: 'If an owner email is configured, a fresh sign-in link has been sent.'
+    };
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
+    const cookieToken = extractOwnerCookie(request);
+
     if (request.method === 'GET' && url.pathname === '/api/chess/state') {
-      const state = await this.getPublicState({ isOwnerSession: false });
+      const isOwnerSession = await this.isOwnerSessionTokenValid(cookieToken);
+      const state = await this.getPublicState({ isOwnerSession });
       return new Response(JSON.stringify(state), {
         status: 200,
         headers: {
@@ -442,6 +631,206 @@ export class MatchSingletonDO {
           'cache-control': 'no-store'
         }
       });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/api/chess/owner-auth') {
+      const token = (url.searchParams.get('token') || '').trim();
+      const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+      if (!/^[0-9a-f]{64}$/i.test(token)) {
+        const html = renderStatusHtml({
+          title: 'Sign-In Link Invalid — Ephemeral Correspondence Chess',
+          heading: 'Sign-in link invalid',
+          message: 'This Owner Mode sign-in link is malformed or expired.',
+          postUrl
+        });
+        return new Response(html, {
+          status: 400,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store'
+          }
+        });
+      }
+      // Prefetch-safe: GET renders confirmation form and does NOT burn the token
+      const html = renderOwnerAuthFormHtml({ token, postUrl });
+      return new Response(html, {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store'
+        }
+      });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/api/chess/owner-auth') {
+      const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+      const contentType = request.headers.get('content-type') || '';
+      let token = '';
+      try {
+        if (contentType.includes('application/json')) {
+          const data = await request.json();
+          token = typeof data?.token === 'string' ? data.token : '';
+        } else {
+          const formText = await request.text();
+          const params = new URLSearchParams(formText);
+          token = params.get('token') || '';
+        }
+      } catch {
+        token = '';
+      }
+
+      const exchanged = await this.exchangeOwnerMagicToken({ token });
+      if (!exchanged.ok) {
+        const html = renderStatusHtml({
+          title: 'Sign-In Failed — Ephemeral Correspondence Chess',
+          heading: 'Sign-in link unavailable',
+          message: exchanged.error,
+          postUrl
+        });
+        return new Response(html, {
+          status: exchanged.status,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store'
+          }
+        });
+      }
+
+      return new Response(null, {
+        status: 303,
+        headers: {
+          location: postUrl,
+          'set-cookie': buildOwnerSetCookie(exchanged.sessionToken),
+          'cache-control': 'no-store'
+        }
+      });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/api/chess/move/owner') {
+      const isOwner = await this.isOwnerSessionTokenValid(cookieToken);
+      if (!isOwner) {
+        return new Response(JSON.stringify({ ok: false, error: 'Owner authentication required.' }), {
+          status: 401,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store'
+          }
+        });
+      }
+
+      let payload;
+      try {
+        payload = await request.json();
+      } catch {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON body.' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json; charset=utf-8' }
+        });
+      }
+
+      const result = await this.submitMove({
+        side: 'b',
+        from: payload?.from,
+        to: payload?.to,
+        promotion: payload?.promotion ?? null,
+        now: typeof payload?.now === 'number' ? payload.now : Date.now()
+      });
+
+      const headers = {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store'
+      };
+
+      if (result.ok) {
+        if (!result.reset) {
+          await this.state.storage.delete(STORAGE_KEYS.OWNER_SESSION_HASH);
+        }
+        headers['set-cookie'] = buildClearOwnerCookie();
+      }
+
+      const publicBody = result.ok
+        ? {
+            ok: true,
+            san: result.san,
+            outcome: result.outcome,
+            reset: Boolean(result.reset),
+            state: result.state
+          }
+        : {
+            ok: false,
+            error: result.error,
+            ...(result.state ? { state: result.state } : {})
+          };
+
+      return new Response(JSON.stringify(publicBody), {
+        status: result.status || (result.ok ? 200 : 400),
+        headers
+      });
+    }
+
+    if (request.method === 'POST' && url.pathname === '/api/chess/concede') {
+      const isOwner = await this.isOwnerSessionTokenValid(cookieToken);
+      if (!isOwner) {
+        return new Response(JSON.stringify({ ok: false, error: 'Owner authentication required.' }), {
+          status: 401,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store'
+          }
+        });
+      }
+
+      const result = await this.concedeAsOwner();
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          outcome: result.outcome,
+          reset: true,
+          state: result.state
+        }),
+        {
+          status: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'set-cookie': buildClearOwnerCookie()
+          }
+        }
+      );
+    }
+
+    if (request.method === 'POST' && url.pathname === '/api/chess/owner-magic-link') {
+      let payload = {};
+      try {
+        payload = await request.json();
+      } catch {
+        payload = {};
+      }
+
+      const result = await this.requestFallbackOwnerMagicLink({
+        clientIp: payload?.clientIp || 'unknown',
+        now: typeof payload?.now === 'number' ? payload.now : Date.now()
+      });
+
+      const headers = {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store'
+      };
+      if (result.retryAfterSec) {
+        headers['retry-after'] = String(result.retryAfterSec);
+      }
+
+      return new Response(
+        JSON.stringify(
+          result.ok
+            ? { ok: true, message: result.message }
+            : { ok: false, error: result.error }
+        ),
+        {
+          status: result.status,
+          headers
+        }
+      );
     }
 
     if (request.method === 'POST' && url.pathname === '/api/chess/move/visitor') {
