@@ -5,6 +5,15 @@ import {
   parseFen,
   positionKey
 } from './chess-engine.js';
+import {
+  generateRandomTokenHex,
+  normalizeAndValidateEmail,
+  sha256Hex
+} from './visitor-security.js';
+
+const IP_WINDOW_MS = 10 * 60 * 1000;
+const IP_MAX_ATTEMPTS = 5;
+const EMAIL_COOLDOWN_MS = 60 * 1000;
 
 export const STORAGE_KEYS = Object.freeze({
   FEN: 'fen',
@@ -38,6 +47,30 @@ export class MatchSingletonDO {
   constructor(state, env = {}) {
     this.state = state;
     this.env = env;
+    this._ipRateMap = new Map();
+    this._emailCooldownMap = new Map();
+  }
+
+  _checkAndRecordIpRate(ipHash, now) {
+    const windowStart = now - IP_WINDOW_MS;
+    const recent = (this._ipRateMap.get(ipHash) || []).filter((ts) => ts > windowStart);
+    if (recent.length >= IP_MAX_ATTEMPTS) {
+      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + IP_WINDOW_MS - now) / 1000));
+      this._ipRateMap.set(ipHash, recent);
+      return { ok: false, retryAfterSec };
+    }
+    recent.push(now);
+    this._ipRateMap.set(ipHash, recent);
+    return { ok: true, retryAfterSec: 0 };
+  }
+
+  _checkEmailCooldown(emailHash, now) {
+    const lastTs = this._emailCooldownMap.get(emailHash);
+    if (typeof lastTs === 'number' && now - lastTs < EMAIL_COOLDOWN_MS) {
+      const retryAfterSec = Math.max(1, Math.ceil((lastTs + EMAIL_COOLDOWN_MS - now) / 1000));
+      return { ok: false, retryAfterSec };
+    }
+    return { ok: true, retryAfterSec: 0 };
   }
 
   async _loadCoreState() {
@@ -98,6 +131,8 @@ export class MatchSingletonDO {
     } catch (err) {
       hookError = err;
     } finally {
+      this._ipRateMap.clear();
+      this._emailCooldownMap.clear();
       await this.state.storage.deleteAll();
     }
     return {
@@ -177,6 +212,83 @@ export class MatchSingletonDO {
     };
   }
 
+  /**
+   * Handles a validated Visitor (White) move with per-IP rate limiting,
+   * transient hashed-email cooldown, and single-email overwrite.
+   */
+  async submitVisitorMove({
+    from,
+    to,
+    promotion = null,
+    email,
+    clientIp = 'unknown',
+    now = Date.now(),
+    onBeforeErase
+  } = {}) {
+    const ipHash = await sha256Hex(`ip:${clientIp}`);
+    const ipCheck = this._checkAndRecordIpRate(ipHash, now);
+    if (!ipCheck.ok) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSec: ipCheck.retryAfterSec,
+        error: 'Too many move attempts from this network. Please try again shortly.'
+      };
+    }
+
+    const emailCheck = normalizeAndValidateEmail(email);
+    if (!emailCheck.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: emailCheck.error
+      };
+    }
+
+    const emailHash = await sha256Hex(`email:${emailCheck.email}`);
+    const cooldown = this._checkEmailCooldown(emailHash, now);
+    if (!cooldown.ok) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSec: cooldown.retryAfterSec,
+        error: 'Please wait a moment before submitting another move with this email.'
+      };
+    }
+
+    const moveResult = await this.submitMove({
+      side: 'w',
+      from,
+      to,
+      promotion,
+      now,
+      onBeforeErase
+    });
+
+    if (!moveResult.ok) {
+      return moveResult;
+    }
+
+    if (moveResult.reset) {
+      return moveResult;
+    }
+
+    const verifyToken = generateRandomTokenHex(32);
+    const verifyTokenHash = await sha256Hex(verifyToken);
+
+    await this.state.storage.put({
+      [STORAGE_KEYS.LAST_VISITOR_EMAIL]: emailCheck.email,
+      [STORAGE_KEYS.LAST_VISITOR_EMAIL_VERIFIED]: false,
+      [STORAGE_KEYS.VISITOR_VERIFY_TOKEN_HASH]: verifyTokenHash
+    });
+    this._emailCooldownMap.set(emailHash, now);
+
+    return {
+      ...moveResult,
+      optInPending: true
+    };
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/api/chess/state') {
@@ -189,6 +301,56 @@ export class MatchSingletonDO {
         }
       });
     }
+
+    if (request.method === 'POST' && url.pathname === '/api/chess/move/visitor') {
+      let payload;
+      try {
+        payload = await request.json();
+      } catch {
+        return new Response(JSON.stringify({ ok: false, error: 'Invalid JSON body.' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json; charset=utf-8' }
+        });
+      }
+
+      const result = await this.submitVisitorMove({
+        from: payload?.from,
+        to: payload?.to,
+        promotion: payload?.promotion ?? null,
+        email: payload?.email,
+        clientIp: payload?.clientIp || 'unknown',
+        now: typeof payload?.now === 'number' ? payload.now : Date.now()
+      });
+
+      const headers = {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store'
+      };
+      if (result.retryAfterSec) {
+        headers['retry-after'] = String(result.retryAfterSec);
+      }
+
+      const publicBody = result.ok
+        ? {
+            ok: true,
+            san: result.san,
+            outcome: result.outcome,
+            reset: Boolean(result.reset),
+            optInPending: Boolean(result.optInPending),
+            state: result.state
+          }
+        : {
+            ok: false,
+            error: result.error,
+            ...(result.state ? { state: result.state } : {})
+          };
+
+      return new Response(JSON.stringify(publicBody), {
+        status: result.status || (result.ok ? 200 : 400),
+        headers
+      });
+    }
+
     return new Response(JSON.stringify({ error: 'Not Found' }), {
       status: 404,
       headers: { 'content-type': 'application/json; charset=utf-8' }
