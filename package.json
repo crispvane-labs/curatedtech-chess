@@ -7,6 +7,7 @@
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "check": "node scripts/pii-config-check.mjs",
-    "verify": "npm test && npm run check"
+    "verify": "npm test && npm run check",
+    "preview": "node scripts/dev-preview.mjs"
   }
 }

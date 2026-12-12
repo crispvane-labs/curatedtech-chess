@@ -1,4 +1,5 @@
 import { MatchSingletonDO } from './match-do.js';
+import { CHESS_WIDGET_JS } from './widget-bundle.js';
 import {
   isAllowedOrigin,
   verifyTurnstileToken
@@ -58,6 +59,18 @@ function getClientIp(request) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    if (request.method === 'GET' && url.pathname === '/assets/chess-widget.js') {
+      return new Response(CHESS_WIDGET_JS, {
+        status: 200,
+        headers: {
+          'content-type': 'application/javascript; charset=utf-8',
+          'x-content-type-options': 'nosniff',
+          'cache-control': 'public, max-age=300'
+        }
+      });
+    }
+
     const id = env.MATCH_SINGLETON.idFromName('global-match');
     const stub = env.MATCH_SINGLETON.get(id);
 
