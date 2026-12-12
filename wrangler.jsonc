@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "curatedtech-chess",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-12",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": false
+    }
+  },
+  "routes": [
+    {
+      "pattern": "www.curatedtech.au/api/chess/*",
+      "zone_name": "curatedtech.au"
+    },
+    {
+      "pattern": "www.curatedtech.au/assets/chess-widget.js",
+      "zone_name": "curatedtech.au"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MATCH_SINGLETON",
+        "class_name": "MatchSingletonDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MatchSingletonDO"]
+    }
+  ]
+}

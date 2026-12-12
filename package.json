@@ -1,0 +1,12 @@
+{
+  "name": "curatedtech-chess-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Ephemeral long-distance correspondence chess Durable Object and Worker for Curated Tech Ideas",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "node scripts/pii-config-check.mjs",
+    "verify": "npm test && npm run check"
+  }
+}
