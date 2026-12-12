@@ -25,6 +25,7 @@ const IP_WINDOW_MS = 10 * 60 * 1000;
 const IP_MAX_ATTEMPTS = 5;
 const MAGIC_LINK_MAX_ATTEMPTS = 3;
 const EMAIL_COOLDOWN_MS = 60 * 1000;
+export const OWNER_INACTIVITY_TIMEOUT_MS = 18 * 24 * 60 * 60 * 1000;
 export const OWNER_COOKIE_NAME = '__Host-chess_owner';
 const OWNER_COOKIE_MAX_AGE = 43200; // 12 hours
 
@@ -259,6 +260,9 @@ export class MatchSingletonDO {
       this._magicLinkRateMap.clear();
       this._emailCooldownMap.clear();
       await this.state.storage.deleteAll();
+      if (typeof this.state.storage.deleteAlarm === 'function') {
+        await this.state.storage.deleteAlarm();
+      }
     }
     return {
       reset: true,
@@ -336,8 +340,16 @@ export class MatchSingletonDO {
       [STORAGE_KEYS.POSITION_COUNTS]: result.positionCounts
     });
 
-    // When the Owner (Black) replies and the match continues, notify verified last visitor
-    if (side === 'b') {
+    // Owner-only 18-day inactivity alarm: arm when White passes turn to Black;
+    // cancel when Black passes turn back to White (Visitors wait indefinitely).
+    if (side === 'w') {
+      if (typeof this.state.storage.setAlarm === 'function') {
+        await this.state.storage.setAlarm(now + OWNER_INACTIVITY_TIMEOUT_MS);
+      }
+    } else if (side === 'b') {
+      if (typeof this.state.storage.deleteAlarm === 'function') {
+        await this.state.storage.deleteAlarm();
+      }
       const [visitorEmail, visitorVerified] = await Promise.all([
         this.state.storage.get(STORAGE_KEYS.LAST_VISITOR_EMAIL),
         this.state.storage.get(STORAGE_KEYS.LAST_VISITOR_EMAIL_VERIFIED)
@@ -614,6 +626,43 @@ export class MatchSingletonDO {
       ok: true,
       status: 202,
       message: 'If an owner email is configured, a fresh sign-in link has been sent.'
+    };
+  }
+
+  /**
+   * Cloudflare Durable Object Alarm handler: fires after 18 days of Owner silence.
+   * Only resets if it is still Black's (Owner's) turn; White's turn never times out.
+   */
+  async alarm() {
+    const core = await this._loadCoreState();
+    if (core.turn !== 'b') {
+      if (typeof this.state.storage.deleteAlarm === 'function') {
+        await this.state.storage.deleteAlarm();
+      }
+      return { triggered: false, reason: 'not_owner_turn' };
+    }
+
+    const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+    const resetResult = await this.resetToVanilla({
+      onBeforeErase: async (snapshot) => {
+        if (snapshot.lastVisitorEmailVerified && snapshot.lastVisitorEmail) {
+          const farewell = buildFinalFarewellEmail({
+            postUrl,
+            san: null,
+            reason: 'owner_timeout',
+            winner: null
+          });
+          await sendEmail(this.env, { to: snapshot.lastVisitorEmail, ...farewell });
+        }
+      }
+    });
+
+    return {
+      triggered: true,
+      reason: 'owner_timeout',
+      reset: true,
+      hookError: resetResult.hookError,
+      state: resetResult.state
     };
   }
 
