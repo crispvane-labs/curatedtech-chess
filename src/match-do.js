@@ -6,14 +6,67 @@ import {
   positionKey
 } from './chess-engine.js';
 import {
+  ALLOWED_ORIGIN,
   generateRandomTokenHex,
   normalizeAndValidateEmail,
   sha256Hex
 } from './visitor-security.js';
+import {
+  DEFAULT_POST_URL,
+  buildFinalFarewellEmail,
+  buildOwnerTurnEmail,
+  buildVisitorOptInEmail,
+  buildVisitorTurnEmail,
+  sendEmail
+} from './email-service.js';
 
 const IP_WINDOW_MS = 10 * 60 * 1000;
 const IP_MAX_ATTEMPTS = 5;
 const EMAIL_COOLDOWN_MS = 60 * 1000;
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function renderStatusHtml({ title, heading, message, postUrl }) {
+  const esc = (s) =>
+    String(s)
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(title)}</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.7; max-width: 560px; margin: 48px auto; padding: 0 20px; color: #1f2937; background: #ffffff; }
+  h1 { font-size: clamp(22px, 1.25rem + 0.8vw, 28px); color: #0f172a; margin-bottom: 12px; }
+  a.btn { display: inline-block; margin-top: 16px; padding: 10px 18px; border-radius: 8px; background: #0f172a; color: #ffffff; text-decoration: none; font-weight: 600; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #0f172a; color: #e2e8f0; }
+    h1 { color: #f8fafc; }
+    a.btn { background: #f8fafc; color: #0f172a; }
+  }
+</style>
+</head>
+<body>
+  <h1>${esc(heading)}</h1>
+  <p>${esc(message)}</p>
+  <a class="btn" href="${esc(postUrl)}">Return to the Chessboard</a>
+</body>
+</html>`;
+}
 
 export const STORAGE_KEYS = Object.freeze({
   FEN: 'fen',
@@ -174,7 +227,23 @@ export class MatchSingletonDO {
     }
 
     if (result.outcome.status !== 'ongoing') {
-      const resetResult = await this.resetToVanilla({ onBeforeErase });
+      const effectiveOnBeforeErase =
+        typeof onBeforeErase === 'function'
+          ? onBeforeErase
+          : async (snapshot) => {
+              if (snapshot.lastVisitorEmailVerified && snapshot.lastVisitorEmail) {
+                const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+                const farewell = buildFinalFarewellEmail({
+                  postUrl,
+                  san: result.san,
+                  reason: result.outcome.reason,
+                  winner: result.outcome.winner
+                });
+                await sendEmail(this.env, { to: snapshot.lastVisitorEmail, ...farewell });
+              }
+            };
+
+      const resetResult = await this.resetToVanilla({ onBeforeErase: effectiveOnBeforeErase });
       return {
         ok: true,
         status: 200,
@@ -194,6 +263,27 @@ export class MatchSingletonDO {
       [STORAGE_KEYS.LAST_MOVE_AT]: now,
       [STORAGE_KEYS.POSITION_COUNTS]: result.positionCounts
     });
+
+    // When the Owner (Black) replies and the match continues, notify verified last visitor
+    if (side === 'b') {
+      const [visitorEmail, visitorVerified] = await Promise.all([
+        this.state.storage.get(STORAGE_KEYS.LAST_VISITOR_EMAIL),
+        this.state.storage.get(STORAGE_KEYS.LAST_VISITOR_EMAIL_VERIFIED)
+      ]);
+      if (visitorVerified === true && typeof visitorEmail === 'string' && visitorEmail.length > 0) {
+        const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+        const turnMsg = buildVisitorTurnEmail({
+          postUrl,
+          san: result.san,
+          moveCount: nextMoves.length
+        });
+        try {
+          await sendEmail(this.env, { to: visitorEmail, ...turnMsg });
+        } catch {
+          // Do not fail a committed chess move on transient email provider errors
+        }
+      }
+    }
 
     return {
       ok: true,
@@ -275,18 +365,70 @@ export class MatchSingletonDO {
 
     const verifyToken = generateRandomTokenHex(32);
     const verifyTokenHash = await sha256Hex(verifyToken);
+    const ownerMagicToken = generateRandomTokenHex(32);
+    const ownerMagicTokenHash = await sha256Hex(ownerMagicToken);
 
     await this.state.storage.put({
       [STORAGE_KEYS.LAST_VISITOR_EMAIL]: emailCheck.email,
       [STORAGE_KEYS.LAST_VISITOR_EMAIL_VERIFIED]: false,
-      [STORAGE_KEYS.VISITOR_VERIFY_TOKEN_HASH]: verifyTokenHash
+      [STORAGE_KEYS.VISITOR_VERIFY_TOKEN_HASH]: verifyTokenHash,
+      [STORAGE_KEYS.OWNER_MAGIC_TOKEN_HASH]: ownerMagicTokenHash
     });
     this._emailCooldownMap.set(emailHash, now);
+
+    const origin = this.env?.PUBLIC_ORIGIN || ALLOWED_ORIGIN;
+    const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+    const verifyUrl = `${origin}/api/chess/verify-email?token=${verifyToken}`;
+    const magicLinkUrl = `${origin}/api/chess/owner-auth?token=${ownerMagicToken}`;
+
+    // Dispatch Owner turn alert + Visitor 1-click opt-in email (never block/revert committed move)
+    const ownerEmail = this.env?.OWNER_EMAIL;
+    const dispatches = [];
+    if (typeof ownerEmail === 'string' && ownerEmail.trim().length > 0) {
+      const ownerMsg = buildOwnerTurnEmail({
+        postUrl,
+        san: moveResult.san,
+        moveCount: moveResult.state.moves.length,
+        magicLinkUrl
+      });
+      dispatches.push(sendEmail(this.env, { to: ownerEmail.trim(), ...ownerMsg }));
+    }
+    const optInMsg = buildVisitorOptInEmail({
+      postUrl,
+      san: moveResult.san,
+      verifyUrl
+    });
+    dispatches.push(sendEmail(this.env, { to: emailCheck.email, ...optInMsg }));
+    await Promise.allSettled(dispatches);
 
     return {
       ...moveResult,
       optInPending: true
     };
+  }
+
+  /**
+   * 1-click opt-in verification for the current active visitor's email.
+   * Uses constant-time hash comparison and burns the token on success.
+   */
+  async verifyVisitorEmail({ token } = {}) {
+    if (typeof token !== 'string' || !/^[0-9a-f]{64}$/i.test(token.trim())) {
+      return { ok: false, status: 400, error: 'Verification link is invalid or expired.' };
+    }
+    const storedHash = await this.state.storage.get(STORAGE_KEYS.VISITOR_VERIFY_TOKEN_HASH);
+    if (typeof storedHash !== 'string' || storedHash.length !== 64) {
+      return { ok: false, status: 400, error: 'Verification link has already been used or expired.' };
+    }
+
+    const candidateHash = await sha256Hex(token.trim().toLowerCase());
+    if (!constantTimeEqual(candidateHash, storedHash)) {
+      return { ok: false, status: 400, error: 'Verification link is invalid or superseded by a newer move.' };
+    }
+
+    await this.state.storage.put(STORAGE_KEYS.LAST_VISITOR_EMAIL_VERIFIED, true);
+    await this.state.storage.delete(STORAGE_KEYS.VISITOR_VERIFY_TOKEN_HASH);
+
+    return { ok: true, status: 200 };
   }
 
   async fetch(request) {
@@ -348,6 +490,34 @@ export class MatchSingletonDO {
       return new Response(JSON.stringify(publicBody), {
         status: result.status || (result.ok ? 200 : 400),
         headers
+      });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/api/chess/verify-email') {
+      const token = url.searchParams.get('token') || '';
+      const result = await this.verifyVisitorEmail({ token });
+      const postUrl = this.env?.BLOG_POST_URL || DEFAULT_POST_URL;
+      const html = result.ok
+        ? renderStatusHtml({
+            title: 'Notification Confirmed — Ephemeral Correspondence Chess',
+            heading: 'You are opted in for the next reply',
+            message:
+              'When the blog author replies as Black, you will receive one email letting you know it is the Visitors\' turn. Your email address will be permanently erased as soon as the match concludes.',
+            postUrl
+          })
+        : renderStatusHtml({
+            title: 'Verification Unavailable — Ephemeral Correspondence Chess',
+            heading: 'Verification link unavailable',
+            message: result.error,
+            postUrl
+          });
+
+      return new Response(html, {
+        status: result.status,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store'
+        }
       });
     }
 

@@ -43,6 +43,19 @@ export default {
       });
     }
 
+    if (request.method === 'GET' && url.pathname === '/api/chess/verify-email') {
+      const id = env.MATCH_SINGLETON.idFromName('global-match');
+      const stub = env.MATCH_SINGLETON.get(id);
+      const res = await stub.fetch(request);
+      return new Response(res.body, {
+        status: res.status,
+        headers: securityHeaders({
+          'content-type': res.headers.get('content-type') || 'text/html; charset=utf-8',
+          'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'"
+        })
+      });
+    }
+
     if (request.method === 'POST' && url.pathname === '/api/chess/move/visitor') {
       if (!isAllowedOrigin(request)) {
         return jsonResponse({ ok: false, error: 'Unauthorized origin.' }, 403);
